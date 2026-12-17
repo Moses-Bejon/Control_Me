@@ -35,7 +35,7 @@ package() {
   install -Dm644 "${source_root}/icon.ico" "${appdir}/icon.ico"
   while IFS= read -r -d '' module; do
     install -Dm644 "${module}" "${appdir}/${module#"${source_root}/"}"
-  done < <(find "${source_root}/modules" -type f -name '*.py' -print0)
+  done < <(find "${source_root}/control_me" -type f -name '*.py' -print0)
 
   install -Dm755 "${source_root}/package/archlinux/control-me" \
     "${pkgdir}/usr/bin/control-me"

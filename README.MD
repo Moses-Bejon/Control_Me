@@ -2,6 +2,18 @@
 
 Control Me is a Python application that monitors your screen activity on a configurable timer and uses AI to help you stay focused. Built with PyQt6 for a single-window interface and integrating with various AI models, it provides real-time feedback to help you avoid distractions and maintain productivity.
 
+## Project structure
+
+The application is organized by responsibility under `control_me/`:
+
+* `ui/` contains the Qt window, generated interface, and a small bridge that marshals background results to the UI thread.
+* `application/` contains settings policy, workflows, and background execution using standard-library futures.
+* `integrations/` adapts screen capture and hosted/local language-model APIs.
+* `storage/` owns the activity history files and SQLite persistence.
+* `prompts/` contains model prompt templates.
+
+`main.py` is the application entry point.
+
 ## Features
 
 * **Live Activity Monitoring:** Captures your screen on a configurable interval to track what you're doing.
@@ -127,7 +139,7 @@ The application uses a `.env` file to store configuration details.  Essential se
 
 ## Activity Memory
 
-Each screenshot observation is logged for the current clock hour. At the start of each new hour, the application generates a natural-language summary of your activities to help you understand your productivity patterns. The `hourly_summaries` table in SQLite contains `date`, `hour_start`, `hour_end`, and `summary`, allowing you to track your focus over time. Historical data is retained for reflection and analysis.
+Each screenshot observation is logged for the current clock hour. At the start of each new hour, the application generates a natural-language summary of your activities to help you understand your productivity patterns. On startup, it catches up on unsummarized hours from the previous 24 hours only. Older activity files and summaries are retained, but are not scanned for catch-up. The `hourly_summaries` table in SQLite contains `date`, `hour_start`, `hour_end`, and `summary`.
 
 ## Environment Variable Overrides
 

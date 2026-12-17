@@ -1,33 +1,32 @@
-import json
 import os
-import tempfile
-import uuid
+from concurrent.futures import Future
 from datetime import datetime, timedelta
 import traceback
-from typing import Any
 
-import dotenv
 import markdown
 from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtGui import QCloseEvent, QColor, QPalette, QResizeEvent
 from PyQt6.QtWidgets import QMainWindow, QMessageBox, QFrame, QLabel, QVBoxLayout
 
-from .interface import UiMainWindow
-from .litellm_generate import WorkerLitellm
-from .local_generate import WorkerLocal
-from .activity_memory import ActivityMemory
-from .text_generate import ConversationWorker, TextSummaryWorker
-from .prompts import CAPTURE_PROMPT, HOURLY_SUMMARY_PROMPT, CHAT_SYSTEM_PROMPT, FEEDBACK_NOTIFICATION_PROMPT
-from .screen_capture import (
-    FlashFreeCaptureUnavailable,
-    capture_screen,
+from control_me.application.coordinator import (
+    ApplicationCoordinator,
+    CaptureResult,
+    ChatResult,
+    FeedbackResult,
 )
+from control_me.application.errors import (
+    DescriptionGenerationError,
+    FlashFreeCaptureUnavailable,
+)
+from control_me.application.settings import (
+    DEFAULT_MODEL_ID,
+    Settings,
+)
+from control_me.ui.interface import UiMainWindow
+from control_me.ui.future_bridge import CompletionHandler, FutureBridge
 
 SCRLLM_ENV_FILE = os.getenv("SCRLLM_ENV_FILE", ".env")
-DEFAULT_MODEL_ID = "gemini/gemini-3.1-flash-lite"
-DEFAULT_CAPTURE_INTERVAL_SECONDS = 120
 PAUSE_REMINDER_INTERVAL_MILLISECONDS = 120_000
-DEFAULT_ACTIVITY_DATA_DIRECTORY = "~/.control_me/activity"
 COMPACT_WINDOW_WIDTH = 360
 COMPACT_WINDOW_HEIGHT = 170
 
@@ -70,23 +69,22 @@ class ChatMessageWidget(QFrame):
 
 
 class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, application: ApplicationCoordinator) -> None:
         super().__init__()
         self.setup_ui(self)
 
+        self.application = application
         self.compact_mode = False
         self.capture_in_progress = False
         self.capture_paused = False
         self.use_flashing_capture = False
-        self.current_capture_path = None
-        self.current_worker = None
-        self.chat_worker = None
-        self.feedback_worker = None
+        self.chat_future = None
+        self.feedback_future = None
         self.conversation = []
-        self.summary_workers = []
-        self.pending_summary_hours = []
-        self.queued_summary_hours = set()
+        self.summary_futures = {}
         self.active_hour = self.current_hour()
+        self.future_bridge = FutureBridge(self)
+        self.future_bridge.completed.connect(self._handle_future_completion)
         
         self.load_config()
         venvpath = os.getenv("VENVPATH", os.path.expanduser("~/.control_me/"))
@@ -102,7 +100,6 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
         # Replace QTextEdit with scrollable message container
         self._setup_chat_container()
         
-        self.activity_memory = ActivityMemory(self.ACTIVITY_DATA_DIRECTORY)
         self.apply_config_to_controls()
         self.setup_runtime_ui()
         self.setup_tray_icon()
@@ -208,14 +205,32 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
             traceback.print_exc()
 
     def load_config(self) -> None:
-        dotenv.load_dotenv(SCRLLM_ENV_FILE, override=True)
-        self.LLM_API_MODEL = os.getenv("LLM_API_KEY") or ""
-        self.LLM_MODEL_ID = os.getenv("LLM_MODEL_ID") or DEFAULT_MODEL_ID
-        self.CAPTURE_INTERVAL_SECONDS = self.parse_capture_interval(os.getenv("CAPTURE_INTERVAL_SECONDS"))
-        self.OLLAMA = os.getenv("OLLAMA") or "0"
-        self.DARK_MODE = os.getenv("DARK_MODE") or "0"
-        self.ICON_SCHEME = os.getenv("ICON_SCHEME") or "default"
-        self.ACTIVITY_DATA_DIRECTORY = os.getenv("ACTIVITY_DATA_DIRECTORY") or DEFAULT_ACTIVITY_DATA_DIRECTORY
+        settings = Settings.load(SCRLLM_ENV_FILE)
+        self.settings = settings
+        self.LLM_API_MODEL = settings.api_key
+        self.LLM_MODEL_ID = settings.model_id
+        self.CAPTURE_INTERVAL_SECONDS = settings.capture_interval_seconds
+        self.OLLAMA = str(int(settings.use_local_model))
+        self.DARK_MODE = str(int(settings.dark_mode))
+        self.ICON_SCHEME = settings.icon_scheme
+        self.ACTIVITY_DATA_DIRECTORY = settings.activity_data_directory
+
+    def watch_future(
+        self,
+        future: Future,
+        handler: CompletionHandler,
+    ) -> None:
+        self.future_bridge.watch(future, handler)
+
+    def _handle_future_completion(
+        self, handler: CompletionHandler, future: Future
+    ) -> None:
+        try:
+            result = future.result()
+        except Exception as error:
+            handler(None, error)
+        else:
+            handler(result, None)
 
     def log_prompt_response(
         self, speaker: str, message: str | list[dict[str, str]]
@@ -231,11 +246,7 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
             print(f"Failed to log prompt/response: {e}")
 
     def parse_capture_interval(self, value: str | None) -> int:
-        try:
-            interval = int(value) if value else DEFAULT_CAPTURE_INTERVAL_SECONDS
-        except ValueError:
-            interval = DEFAULT_CAPTURE_INTERVAL_SECONDS
-        return max(5, interval)
+        return Settings.parse_capture_interval(value)
 
     def apply_config_to_controls(self) -> None:
         self.api_key_input.setText(self.LLM_API_MODEL)
@@ -306,7 +317,7 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
 
     def send_chat_message(self) -> None:
         message = self.message_input.text().strip()
-        if not message or self.chat_worker is not None:
+        if not message or self.chat_future is not None:
             return
 
         self.message_input.clear()
@@ -317,143 +328,43 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
 
         self.load_config()
 
-        messages = self.chat_messages_with_context()
-
-        self.log_prompt_response("System", messages)
-
-        worker = ConversationWorker(
-            messages,
-            self.LLM_API_MODEL,
-            self.LLM_MODEL_ID,
-            self.OLLAMA == "1",
+        self.chat_future = self.application.submit_chat(
+            self.active_hour, self.conversation, self.settings
         )
-        worker.finished.connect(lambda reply, active_worker=worker: self.handle_chat_finished(reply, active_worker))
-        worker.error.connect(lambda error, active_worker=worker: self.handle_chat_error(error, active_worker))
-        self.chat_worker = worker
         self.message_input.setEnabled(False)
         self.send_button.setEnabled(False)
-        worker.start()
+        self.watch_future(self.chat_future, self.handle_chat_completion)
 
-    def chat_messages_with_context(self) -> list[dict[str, str]]:
-        """Build a chronologically-ordered list of messages for the LLM.
+    def handle_chat_completion(
+        self, result: object | None, error: Exception | None
+    ) -> None:
+        if error is not None:
+            self.handle_chat_error(str(error))
+        elif isinstance(result, ChatResult):
+            self.log_prompt_response("System", result.messages)
+            self.handle_chat_finished(result.reply)
+        else:
+            self.handle_chat_error("The chat workflow returned an invalid result.")
 
-        - Hourly summaries are added as user messages and labelled with their end timestamp ([end]).
-        - Each observation line in the current hour file becomes an individual user message
-          prefixed with an ISO-8601 timestamp so events sort chronologically.
-        - In-session conversation turns (self.conversation) must include a 'ts' ISO timestamp
-          value; user turns are exposed to the model with a visible timestamp prefix, while
-          assistant turns are included without an exposed timestamp but are ordered by their ts.
-        """
-        # Read stored data
-        current_observations = self.activity_memory.read_hour(self.active_hour) or ""
-        summaries = self.activity_memory.summaries_for_date(
-            self.active_hour.date(), exclude_hour=self.active_hour
-        )
-
-        # timezone info: use naive datetimes (no tzinfo)
-
-        system_msg = {"role": "system", "content": CHAT_SYSTEM_PROMPT}
-
-        # Gather events as (dt, message_dict) so everything can be sorted chronologically
-        events: list[tuple[datetime, dict[str, str]]] = []
-
-        # Hourly summaries: use the hour_end as the event time, format visible as [end]
-        if summaries:
-            for hour_start, hour_end, summary in summaries:
-                try:
-                    t = datetime.strptime(hour_end, "%H:%M:%S").time()
-                    dt = datetime(
-                        self.active_hour.year,
-                        self.active_hour.month,
-                        self.active_hour.day,
-                        t.hour,
-                        t.minute,
-                        t.second,
-                    )
-                except Exception:
-                    dt = datetime.now()
-                content = f"[{dt.strftime('%Y-%m-%d %H:%M:%S')}] {summary}"
-                events.append((dt, {"role": "user", "content": content}))
-
-        # Current-hour observations: each line becomes its own timestamped user message
-        for line in current_observations.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                possible_time = line[:8]
-                recorded_time = datetime.strptime(possible_time, "%H:%M:%S").time()
-                desc = line[8:].strip()
-                dt = datetime(
-                    self.active_hour.year,
-                    self.active_hour.month,
-                    self.active_hour.day,
-                    recorded_time.hour,
-                    recorded_time.minute,
-                    recorded_time.second,
-                )
-                content = f"[{dt.strftime('%Y-%m-%d %H:%M:%S')}] {desc}"
-            except Exception:
-                # Untimestamped observation -> place at hour start
-                dt = datetime(
-                    self.active_hour.year,
-                    self.active_hour.month,
-                    self.active_hour.day,
-                    self.active_hour.hour,
-                    0,
-                    0,
-                )
-                content = f"[{dt.strftime('%Y-%m-%d %H:%M:%S')}] {line}"
-            events.append((dt, {"role": "user", "content": content}))
-
-        # In-session conversation turns: include timestamps (ts) and interleave
-        for turn in self.conversation:
-            # default to now if no timestamp present
-            ts = turn.get("ts")
-            if ts:
-                try:
-                    dt = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
-                except Exception:
-                    dt = datetime.now()
-            else:
-                dt = datetime.now()
-
-            if turn.get("role") == "user":
-                # Expose user message to LLM with visible timestamp
-                content = f"[{dt.strftime('%Y-%m-%d %H:%M:%S')}] {turn.get('content', '')}"
-                events.append((dt, {"role": "user", "content": content}))
-            else:
-                # Assistant messages should NOT include visible timestamps in content
-                events.append((dt, {"role": "assistant", "content": turn.get('content', '')}))
-
-        # Sort events chronologically
-        events.sort(key=lambda e: e[0])
-
-        # Assemble final messages list: system prompt first, then chronologically-ordered events
-        messages = [system_msg] + [msg for _dt, msg in events]
-
-        return messages
-
-    def handle_chat_finished(self, reply: str, worker: ConversationWorker) -> None:
+    def handle_chat_finished(self, reply: str) -> None:
         reply = reply.strip()
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         # Timestamp assistant reply for chronological interleaving but do NOT expose timestamp in content
         self.conversation.append({"role": "assistant", "content": reply, "ts": ts})
         self.append_chat_message("ControlMe", reply)
         self.log_prompt_response("ControlMe", reply)
-        self.finish_chat(worker)
+        self.finish_chat()
 
-    def handle_chat_error(self, error: str, worker: ConversationWorker) -> None:
+    def handle_chat_error(self, error: str) -> None:
         reply = f"I couldn't generate a reply: {error}"
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.conversation.append({"role": "assistant", "content": reply, "ts": ts})
         self.append_chat_message("ControlMe", reply)
         self.log_prompt_response("ControlMe", reply)
-        self.finish_chat(worker)
+        self.finish_chat()
 
-    def finish_chat(self, worker: ConversationWorker) -> None:
-        if self.chat_worker is worker:
-            self.chat_worker = None
+    def finish_chat(self) -> None:
+        self.chat_future = None
         self.message_input.setEnabled(True)
         self.send_button.setEnabled(True)
         self.message_input.setFocus()
@@ -511,93 +422,29 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
         self.hourly_summary_timer.start(milliseconds)
 
     def rollover_hour(self) -> None:
-        completed_hour = self.active_hour
         self.active_hour = self.current_hour()
-        if completed_hour < self.active_hour:
-            self.queue_hourly_summary(completed_hour)
         self.reconcile_completed_hours()
         self.schedule_next_hour_rollover()
 
     def reconcile_completed_hours(self) -> None:
-        """Queue every recorded hour that ended while the app was not running."""
-        for completed_hour in self.activity_memory.completed_unsummarized_hours(self.active_hour):
-            self.queue_hourly_summary(completed_hour)
-
-    def queue_hourly_summary(self, completed_hour: datetime) -> None:
-        completed_hour = completed_hour.replace(minute=0, second=0, microsecond=0)
-        if (
-            completed_hour in self.queued_summary_hours
-            or self.activity_memory.has_summary(completed_hour)
-        ):
-            return
-
-        self.queued_summary_hours.add(completed_hour)
-        self.pending_summary_hours.append(completed_hour)
-        self.start_next_hourly_summary()
-
-    def start_next_hourly_summary(self) -> None:
-        if self.summary_workers or not self.pending_summary_hours:
-            return
-
-        completed_hour = self.pending_summary_hours.pop(0)
-        observations = self.activity_memory.read_hour(completed_hour)
-        if not observations:
-            self.queued_summary_hours.discard(completed_hour)
-            self.start_next_hourly_summary()
-            return
-
-        self.start_hourly_summary_worker(completed_hour, observations)
-
-    def start_hourly_summary_worker(
-        self, completed_hour: datetime, observations: str
-    ) -> None:
         self.load_config()
-        capture_interval_seconds = self.CAPTURE_INTERVAL_SECONDS
-        worker = TextSummaryWorker(
-            observations,
-            self.LLM_API_MODEL,
-            self.LLM_MODEL_ID,
-            self.OLLAMA == "1",
-            HOURLY_SUMMARY_PROMPT,
-        )
-        worker.finished.connect(
-            lambda summary, hour=completed_hour, source_observations=observations,
-            interval=capture_interval_seconds, active_worker=worker: self.save_hourly_summary(
-                hour, summary, source_observations, interval, active_worker
+        for completed_hour, future in self.application.submit_missing_hourly_summaries(
+            self.active_hour, self.settings
+        ):
+            self.summary_futures[completed_hour] = future
+            self.watch_future(
+                future,
+                lambda result, error, hour=completed_hour: self.handle_summary_completion(
+                    hour, result, error
+                ),
             )
-        )
-        worker.error.connect(
-            lambda error, hour=completed_hour, active_worker=worker: self.handle_hourly_summary_error(
-                hour, error, active_worker
-            )
-        )
-        self.summary_workers.append(worker)
-        worker.start()
 
-    def save_hourly_summary(
-        self,
-        completed_hour: datetime,
-        summary: str,
-        observations: str,
-        capture_interval_seconds: int,
-        worker: TextSummaryWorker,
+    def handle_summary_completion(
+        self, hour: datetime, result: object | None, error: Exception | None
     ) -> None:
-        self.activity_memory.save_summary(
-            completed_hour, summary, observations, capture_interval_seconds
-        )
-        if worker in self.summary_workers:
-            self.summary_workers.remove(worker)
-        self.queued_summary_hours.discard(completed_hour)
-        self.start_next_hourly_summary()
-
-    def handle_hourly_summary_error(
-        self, completed_hour: datetime, error: str, worker: TextSummaryWorker
-    ) -> None:
-        print(f"Unable to summarise {completed_hour:%Y-%m-%d %H:00}: {error}")
-        if worker in self.summary_workers:
-            self.summary_workers.remove(worker)
-        self.queued_summary_hours.discard(completed_hour)
-        self.start_next_hourly_summary()
+        self.summary_futures.pop(hour, None)
+        if error is not None:
+            print(f"Unable to summarise {hour:%Y-%m-%d %H:00}: {error}")
 
     def set_capture_loop_paused(
         self,
@@ -635,14 +482,15 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
         capture_interval_seconds = self.parse_capture_interval(self.capture_interval_input.text())
         icon_scheme = self.icon_scheme_combobox.currentText()
 
-        with open(SCRLLM_ENV_FILE, "w") as env_file:
-            env_file.write(f"LLM_API_KEY={llm_api_model}\n")
-            env_file.write(f"LLM_MODEL_ID={llm_model_id}\n")
-            env_file.write(f"CAPTURE_INTERVAL_SECONDS={capture_interval_seconds}\n")
-            env_file.write(f"OLLAMA={'1' if self.ollama_checkbox.isChecked() else '0'}\n")
-            env_file.write(f"DARK_MODE={'1' if self.dark_mode_checkbox.isChecked() else '0'}\n")
-            env_file.write(f"ICON_SCHEME={icon_scheme}\n")
-            env_file.write(f"ACTIVITY_DATA_DIRECTORY={self.ACTIVITY_DATA_DIRECTORY}\n")
+        Settings(
+            api_key=llm_api_model,
+            model_id=llm_model_id,
+            capture_interval_seconds=capture_interval_seconds,
+            use_local_model=self.ollama_checkbox.isChecked(),
+            dark_mode=self.dark_mode_checkbox.isChecked(),
+            icon_scheme=icon_scheme,
+            activity_data_directory=self.ACTIVITY_DATA_DIRECTORY,
+        ).save(SCRLLM_ENV_FILE)
 
         self.load_config()
         self.apply_config_to_controls()
@@ -652,14 +500,7 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
         self.show_message("Configuration saved successfully!")
 
     def reset_configurations(self) -> None:
-        with open(SCRLLM_ENV_FILE, "w") as env_file:
-            env_file.write("LLM_API_KEY=\n")
-            env_file.write(f"LLM_MODEL_ID={DEFAULT_MODEL_ID}\n")
-            env_file.write(f"CAPTURE_INTERVAL_SECONDS={DEFAULT_CAPTURE_INTERVAL_SECONDS}\n")
-            env_file.write("OLLAMA=0\n")
-            env_file.write("DARK_MODE=0\n")
-            env_file.write("ICON_SCHEME=default\n")
-            env_file.write(f"ACTIVITY_DATA_DIRECTORY={DEFAULT_ACTIVITY_DATA_DIRECTORY}\n")
+        Settings().save(SCRLLM_ENV_FILE)
 
         self.load_config()
         self.apply_config_to_controls()
@@ -676,79 +517,39 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
         This runs separately from user-initiated chat so a slow notification decision never
         blocks sending a message.  At most one decision can be in flight at a time.
         """
-        if self.feedback_worker is not None:
+        if self.feedback_future is not None:
             return
 
         self.load_config()
-        messages = self.chat_messages_with_context()
-        messages.append({"role": "system", "content": FEEDBACK_NOTIFICATION_PROMPT})
-
-        self.log_prompt_response("System", messages)
-
-        worker = ConversationWorker(
-            messages,
-            self.LLM_API_MODEL,
-            self.LLM_MODEL_ID,
-            self.OLLAMA == "1",
+        future = self.application.submit_feedback_notification(
+            self.active_hour, self.conversation, self.settings
         )
-        worker.finished.connect(
-            lambda reply, active_worker=worker: self.handle_feedback_notification_finished(
-                reply, active_worker
-            )
-        )
-        worker.error.connect(
-            lambda error, active_worker=worker: self.handle_feedback_notification_error(
-                error, active_worker
-            )
-        )
-        self.feedback_worker = worker
-        worker.start()
+        self.feedback_future = future
+        self.watch_future(future, self.handle_feedback_notification_completion)
 
-    def handle_feedback_notification_finished(
-        self, reply: str, worker: ConversationWorker
+    def handle_feedback_notification_completion(
+        self, result: object | None, error: Exception | None
     ) -> None:
-        if self.feedback_worker is not worker:
+        self.feedback_future = None
+        if error is not None:
+            print(f"Unable to generate feedback notification: {error}")
             return
 
-        self.feedback_worker = None
-        response = reply.strip()
-        try:
-            decision = json.loads(response)
-        except (json.JSONDecodeError, TypeError):
-            print("Ignoring malformed feedback notification response.")
+        feedback = result
+        if not isinstance(feedback, FeedbackResult):
+            print("Feedback workflow returned an invalid result.")
             return
 
-        if not isinstance(decision, dict):
-            print("Ignoring feedback notification response that is not a JSON object.")
+        self.log_prompt_response("System", feedback.messages)
+        self.log_prompt_response("ControlMe", feedback.raw_response)
+        if feedback.notification is None:
             return
 
-        notify = decision.get("notify")
-        critical = decision.get("critical")
-        message = decision.get("message")
-        if not all(isinstance(value, bool) for value in (notify, critical)) or not isinstance(message, str):
-            print("Ignoring feedback notification response with an invalid schema.")
-            return
-
-        self.log_prompt_response("ControlMe", reply)
-
-        if not notify:
-            return
-
-        message = message.strip()
-        if not message:
-            return
-
+        message = feedback.notification.message
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.conversation.append({"role": "assistant", "content": message, "ts": ts})
         self.append_chat_message("ControlMe", message)
-        self.notify(message, critical=critical)
-
-    def handle_feedback_notification_error(
-        self, error: str, worker: ConversationWorker
-    ) -> None:
-        if self.feedback_worker is worker:
-            self.feedback_worker = None
-        print(f"Unable to generate feedback notification: {error}")
+        self.notify(message, critical=feedback.notification.critical)
 
     def restart_capture_timer(self) -> None:
         self.capture_timer.stop()
@@ -766,40 +567,71 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
         QTimer.singleShot(150, self.perform_capture)
 
     def perform_capture(self) -> None:
-        try:
-            image = capture_screen(use_flashing_fallback=self.use_flashing_capture)
-        except FlashFreeCaptureUnavailable as exc:
-            if not self.confirm_flashing_capture(exc):
-                self.capture_in_progress = False
-                self.set_capture_loop_paused(
-                    True,
-                    "Capture paused. Install the GNOME Wayland capture dependencies for flash-free screenshots.",
-                )
-                return
-
-            self.use_flashing_capture = True
-            try:
-                image = capture_screen(use_flashing_fallback=True)
-            except Exception as fallback_error:
-                self.handle_screen_capture_error(fallback_error)
-                return
-        except ImportError as exc:
+        self.load_config()
+        model_id = self.settings.model_id.strip()
+        if not model_id:
             self.set_capture_loop_paused(
-                True, "Capture loop paused because pyscreenshot is missing.", notify_immediately=True
+                True,
+                "Capture loop paused because the model ID is missing.",
+                notify_immediately=True,
             )
             self.capture_in_progress = False
-            traceback.print_exc()
-            self.show_error_message(str(exc))
-            return
-        except Exception as exc:
-            self.handle_screen_capture_error(exc)
+            self.show_error_message("Model ID is required.")
             return
 
-        image.thumbnail((1000, 700))
-        self.current_capture_path = self.save_capture_to_tempfile(image)
-        self.status_label.setText("Writing description...")
+        self.status_label.setText("Capturing screenshot and generating description...")
         self.update_compact_label()
-        self.start_description_worker()
+        future = self.application.submit_capture(
+            self.settings, use_flashing_fallback=self.use_flashing_capture
+        )
+        self.watch_future(future, self.handle_capture_completion)
+
+    def handle_capture_completion(
+        self, result: object | None, error: Exception | None
+    ) -> None:
+        if error is not None:
+            if isinstance(error, FlashFreeCaptureUnavailable):
+                if self.confirm_flashing_capture(error):
+                    self.use_flashing_capture = True
+                    self.perform_capture()
+                else:
+                    self.capture_in_progress = False
+                    self.set_capture_loop_paused(
+                        True,
+                        "Capture paused. Install the GNOME Wayland capture dependencies for flash-free screenshots.",
+                    )
+                return
+
+            if isinstance(error, ImportError):
+                self.set_capture_loop_paused(
+                    True,
+                    "Capture loop paused because pyscreenshot is missing.",
+                    notify_immediately=True,
+                )
+                self.capture_in_progress = False
+                self.show_error_message(str(error))
+                return
+
+            if isinstance(error, DescriptionGenerationError):
+                self.set_capture_loop_paused(
+                    True,
+                    "Capture loop paused because description generation failed.",
+                    notify_immediately=True,
+                )
+                self.show_error_message(str(error))
+                self.finish_capture_cycle()
+                return
+
+            self.handle_screen_capture_error(error)
+            return
+
+        if not isinstance(result, CaptureResult):
+            self.handle_screen_capture_error(
+                RuntimeError("Capture workflow returned an invalid result.")
+            )
+            return
+
+        self.handle_description_finished(result)
 
     def confirm_flashing_capture(self, error: Exception) -> bool:
         message_box = QMessageBox(self)
@@ -834,71 +666,25 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
             notify_immediately=True,
         )
         self.capture_in_progress = False
-        traceback.print_exc()
+        print(f"Screen capture failed: {error}")
         self.show_error_message(str(error))
 
-    def save_capture_to_tempfile(self, image: Any) -> str:
-        capture_name = f"control_me_{uuid.uuid4().hex}.png"
-        capture_path = os.path.join(tempfile.gettempdir(), capture_name)
-        image.save(capture_path, "PNG")
-        return capture_path
-
-    def start_description_worker(self) -> None:
-        self.load_config()
-        model_id = (self.LLM_MODEL_ID or "").strip()
-        if not model_id:
-            self.set_capture_loop_paused(
-                True, "Capture loop paused because the model ID is missing.", notify_immediately=True
-            )
-            self.capture_in_progress = False
-            self.show_error_message("Model ID is required.")
-            return
-
-        if self.OLLAMA == "1":
-            worker = WorkerLocal(self.current_capture_path, self.LLM_API_MODEL, model_id, CAPTURE_PROMPT)
-        else:
-            worker = WorkerLitellm(self.current_capture_path, self.LLM_API_MODEL, model_id, CAPTURE_PROMPT)
-
-        worker.finished.connect(self.handle_description_finished)
-        worker.error.connect(self.handle_description_error)
-        worker.start()
-        self.current_worker = worker
-
-    def handle_description_finished(self, description: str) -> None:
-        # Collapse any internal newlines/spurious whitespace from the model into single spaces
-        # so each observation is written as a single line in the hourly file.
-        cleaned = " ".join(description.split())
-        self.latest_description = cleaned
-        self.activity_memory.append_observation(datetime.now(), self.latest_description)
+    def handle_description_finished(self, result: CaptureResult) -> None:
+        self.latest_description = result.description
         try:
             self.possibly_give_feedback_notification()
         except Exception:
             # Don't allow notification failures to interrupt the capture flow.
             traceback.print_exc()
         self.status_label.setText(
-            f"Last updated {datetime.now().strftime('%H:%M:%S')} | every "
+            f"Last updated {result.observed_at.strftime('%H:%M:%S')} | every "
             f"{self.CAPTURE_INTERVAL_SECONDS} seconds"
-            f"{' | regular screenshots may flash' if self.use_flashing_capture else ''}"
+            f"{' | regular screenshots may flash' if result.used_flashing_fallback else ''}"
         )
         self.update_compact_label()
         self.finish_capture_cycle()
 
-    def handle_description_error(self, error: str) -> None:
-        self.set_capture_loop_paused(
-            True, "Capture loop paused because description generation failed.", notify_immediately=True
-        )
-        self.show_error_message(error)
-        self.finish_capture_cycle()
-
     def finish_capture_cycle(self) -> None:
-        if self.current_capture_path and os.path.exists(self.current_capture_path):
-            try:
-                os.remove(self.current_capture_path)
-            except OSError:
-                pass
-
-        self.current_capture_path = None
-        self.current_worker = None
         self.capture_in_progress = False
 
         if not self.capture_paused and not self.capture_timer.isActive():
@@ -951,4 +737,6 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
         error_message.exec()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.future_bridge.shutdown()
+        self.application.shutdown()
         event.accept()

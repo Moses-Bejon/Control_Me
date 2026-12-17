@@ -64,23 +64,20 @@ class ActivityMemory:
         return row is not None
 
     def completed_unsummarized_hours(self, now: datetime | None = None) -> list[datetime]:
-        """Return recorded hours that ended before ``now`` and need a summary."""
+        """Return recorded unsummarized hours from the previous 24 hours."""
         current_hour = (now or datetime.now()).replace(
             minute=0, second=0, microsecond=0
         )
+        first_hour = current_hour - timedelta(hours=24)
         completed_hours = []
 
-        for path in self.hours_directory.glob("*.txt"):
-            try:
-                hour = datetime.strptime(path.stem, "%Y-%m-%d-%H")
-            except ValueError:
-                traceback.print_exc()
-                continue
-
-            if hour < current_hour and not self.has_summary(hour):
+        hour = first_hour
+        while hour < current_hour:
+            if self.hourly_file_path(hour).exists() and not self.has_summary(hour):
                 completed_hours.append(hour)
+            hour += timedelta(hours=1)
 
-        return sorted(completed_hours)
+        return completed_hours
 
     def summaries_for_date(
         self, on_date: date, exclude_hour: datetime | None = None
