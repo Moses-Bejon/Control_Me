@@ -10,9 +10,7 @@ import dotenv
 import markdown
 from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtGui import QCloseEvent, QColor, QPalette, QResizeEvent
-from PyQt6.QtWidgets import (
-    QMainWindow, QMessageBox, QFrame, QLabel, QVBoxLayout
-)
+from PyQt6.QtWidgets import QMainWindow, QMessageBox, QFrame, QLabel, QVBoxLayout
 
 from .interface import UiMainWindow
 from .litellm_generate import WorkerLitellm
@@ -20,6 +18,10 @@ from .local_generate import WorkerLocal
 from .activity_memory import ActivityMemory
 from .text_generate import ConversationWorker, TextSummaryWorker
 from .prompts import CAPTURE_PROMPT, HOURLY_SUMMARY_PROMPT, CHAT_SYSTEM_PROMPT, FEEDBACK_NOTIFICATION_PROMPT
+from .screen_capture import (
+    FlashFreeCaptureUnavailable,
+    capture_screen,
+)
 
 SCRLLM_ENV_FILE = os.getenv("SCRLLM_ENV_FILE", ".env")
 DEFAULT_MODEL_ID = "gemini/gemini-3.1-flash-lite"
@@ -75,6 +77,7 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
         self.compact_mode = False
         self.capture_in_progress = False
         self.capture_paused = False
+        self.use_flashing_capture = False
         self.current_capture_path = None
         self.current_worker = None
         self.chat_worker = None
@@ -764,7 +767,22 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
 
     def perform_capture(self) -> None:
         try:
-            import pyscreenshot as ImageGrab
+            image = capture_screen(use_flashing_fallback=self.use_flashing_capture)
+        except FlashFreeCaptureUnavailable as exc:
+            if not self.confirm_flashing_capture(exc):
+                self.capture_in_progress = False
+                self.set_capture_loop_paused(
+                    True,
+                    "Capture paused. Install the GNOME Wayland capture dependencies for flash-free screenshots.",
+                )
+                return
+
+            self.use_flashing_capture = True
+            try:
+                image = capture_screen(use_flashing_fallback=True)
+            except Exception as fallback_error:
+                self.handle_screen_capture_error(fallback_error)
+                return
         except ImportError as exc:
             self.set_capture_loop_paused(
                 True, "Capture loop paused because pyscreenshot is missing.", notify_immediately=True
@@ -773,23 +791,51 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
             traceback.print_exc()
             self.show_error_message(str(exc))
             return
-
-        try:
-            image = ImageGrab.grab()
-            image.thumbnail((1000, 700))
         except Exception as exc:
-            self.set_capture_loop_paused(
-                True, "Capture loop paused because the screen capture failed.", notify_immediately=True
-            )
-            self.capture_in_progress = False
-            traceback.print_exc()
-            self.show_error_message(str(exc))
+            self.handle_screen_capture_error(exc)
             return
 
+        image.thumbnail((1000, 700))
         self.current_capture_path = self.save_capture_to_tempfile(image)
         self.status_label.setText("Writing description...")
         self.update_compact_label()
         self.start_description_worker()
+
+    def confirm_flashing_capture(self, error: Exception) -> bool:
+        message_box = QMessageBox(self)
+        message_box.setIcon(QMessageBox.Icon.Warning)
+        message_box.setWindowTitle("Flash-free capture unavailable")
+        message_box.setText(
+            "Control Me could not take a flash-free screenshot in this GNOME Wayland session."
+        )
+        message_box.setInformativeText(
+            f"{error}\n\n"
+            "If the ScreenCast dependencies are missing, install them to restore flash-free "
+            "screenshots:\n"
+            "sudo apt install python3-gi gir1.2-gstreamer-1.0 "
+            "gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire "
+            "gstreamer1.0-plugins-base\n\n"
+            "Continue with regular screenshots instead? They may flash the screen. "
+            "This choice applies until Control Me is restarted."
+        )
+        continue_button = message_box.addButton(
+            "Continue (screenshots may flash)", QMessageBox.ButtonRole.AcceptRole
+        )
+        pause_button = message_box.addButton(
+            "Pause capture", QMessageBox.ButtonRole.RejectRole
+        )
+        message_box.setDefaultButton(pause_button)
+        message_box.exec()
+        return message_box.clickedButton() is continue_button
+
+    def handle_screen_capture_error(self, error: Exception) -> None:
+        self.set_capture_loop_paused(
+            True, f"Capture loop paused because screen capture failed: {error}",
+            notify_immediately=True,
+        )
+        self.capture_in_progress = False
+        traceback.print_exc()
+        self.show_error_message(str(error))
 
     def save_capture_to_tempfile(self, image: Any) -> str:
         capture_name = f"control_me_{uuid.uuid4().hex}.png"
@@ -830,7 +876,9 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
             # Don't allow notification failures to interrupt the capture flow.
             traceback.print_exc()
         self.status_label.setText(
-            f"Last updated {datetime.now().strftime('%H:%M:%S')} | every {self.CAPTURE_INTERVAL_SECONDS} seconds"
+            f"Last updated {datetime.now().strftime('%H:%M:%S')} | every "
+            f"{self.CAPTURE_INTERVAL_SECONDS} seconds"
+            f"{' | regular screenshots may flash' if self.use_flashing_capture else ''}"
         )
         self.update_compact_label()
         self.finish_capture_cycle()

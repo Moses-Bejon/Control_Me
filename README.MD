@@ -84,6 +84,29 @@ This builds and installs the package. The **Control Me** desktop entry launches 
       py main.py
       ```
 
+### Flash-free capture on GNOME Wayland
+
+In GNOME Wayland sessions, Control Me captures a frame through Mutter
+ScreenCast and PipeWire instead of the screenshot API that triggers GNOME's
+flash. This backend is selected only when the session is Wayland and the
+desktop is GNOME; other desktops and display systems keep using `pyscreenshot`.
+
+When launched with `Control_Me.sh`, the script detects GNOME Wayland and offers
+to install the missing system packages using apt, dnf, or pacman. It requests
+administrator authorization when needed. If automatic setup is unavailable or
+fails, install the packages manually:
+
+```bash
+sudo apt install python3-gi gir1.2-gstreamer-1.0 \
+    gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire \
+    gstreamer1.0-plugins-base
+```
+
+If flash-free capture is unavailable, the application explains the issue and
+shows the installation command. You can pause capture or explicitly continue
+with regular screenshots, which may trigger GNOME's flash; that choice lasts
+until Control Me is restarted.
+
 ## Usage
 
 1. Provide your API keys and configure settings in the `.env` file or the application's settings tab.

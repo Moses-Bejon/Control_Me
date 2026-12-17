@@ -68,6 +68,107 @@ detect_python() {
     fi
 }
 
+is_gnome_wayland() {
+    local session_type="${XDG_SESSION_TYPE,,}"
+    local desktop="${XDG_CURRENT_DESKTOP:-} ${DESKTOP_SESSION:-} ${GNOME_DESKTOP_SESSION_ID:-}"
+    desktop="${desktop,,}"
+
+    if [[ "$session_type" != "wayland" ]]; then
+        [[ -z "$session_type" && -n "$WAYLAND_DISPLAY" ]] || return 1
+    fi
+    [[ "$desktop" == *gnome* ]]
+}
+
+setup_gnome_wayland_capture() {
+    is_gnome_wayland || return 0
+
+    local -a packages install_command missing_packages
+    local package manager
+    if command -v apt-get >/dev/null 2>&1 && command -v dpkg-query >/dev/null 2>&1; then
+        manager="apt"
+        packages=(
+            python3-gi
+            gir1.2-gstreamer-1.0
+            gir1.2-gst-plugins-base-1.0
+            gstreamer1.0-pipewire
+            gstreamer1.0-plugins-base
+        )
+    elif command -v dnf >/dev/null 2>&1 && command -v rpm >/dev/null 2>&1; then
+        manager="dnf"
+        packages=(
+            python3-gobject
+            gstreamer1
+            gstreamer1-plugins-base
+            gstreamer1-plugin-pipewire
+        )
+    elif command -v pacman >/dev/null 2>&1; then
+        manager="pacman"
+        packages=(
+            python-gobject
+            gstreamer
+            gst-plugins-base
+            gst-plugin-pipewire
+        )
+    else
+        echo "GNOME Wayland detected, but no supported package manager was found."
+        echo "Install the Python GObject bindings, GStreamer introspection/base plugins, and PipeWire GStreamer plugin for your distribution."
+        return 0
+    fi
+
+    missing_packages=()
+    for package in "${packages[@]}"; do
+        case "$manager" in
+            apt)
+                dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null | grep -qx installed \
+                    || missing_packages+=("$package")
+                ;;
+            dnf)
+                rpm -q "$package" >/dev/null 2>&1 || missing_packages+=("$package")
+                ;;
+            pacman)
+                pacman -Q "$package" >/dev/null 2>&1 || missing_packages+=("$package")
+                ;;
+        esac
+    done
+
+    if ((${#missing_packages[@]} == 0)); then
+        return 0
+    fi
+
+    echo "GNOME Wayland detected. Installing flash-free screenshot dependencies: ${missing_packages[*]}"
+    case "$manager" in
+        apt) install_command=(apt-get install -y "${missing_packages[@]}") ;;
+        dnf) install_command=(dnf install -y "${missing_packages[@]}") ;;
+        pacman) install_command=(pacman -S --needed --noconfirm "${missing_packages[@]}") ;;
+    esac
+
+    if [[ "$EUID" -eq 0 ]]; then
+        "${install_command[@]}" || {
+            echo "Could not install flash-free screenshot dependencies; Control Me will continue."
+            return 0
+        }
+    elif [[ -t 0 ]] && command -v sudo >/dev/null 2>&1; then
+        sudo "${install_command[@]}" || {
+            echo "Could not install flash-free screenshot dependencies; Control Me will continue."
+            return 0
+        }
+    elif command -v pkexec >/dev/null 2>&1; then
+        pkexec "${install_command[@]}" || {
+            echo "Could not install flash-free screenshot dependencies; Control Me will continue."
+            return 0
+        }
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo -n "${install_command[@]}" || {
+            echo "Administrator permission is needed to install flash-free screenshot dependencies."
+            echo "Run the launcher from a terminal or install the dependencies with your package manager."
+            return 0
+        }
+    else
+        echo "Administrator permission is needed to install flash-free screenshot dependencies."
+        echo "Install these packages with your distribution's package manager: ${missing_packages[*]}"
+    fi
+}
+
 # Prepare env file
 if [[ -n "$SCRLLM_ENV_FILE" && ! -e "$SCRLLM_ENV_FILE" ]]; then
     [ ! -e "${SCRLLM_ENV_FILE%/*}" ] && mkdir -p "${SCRLLM_ENV_FILE%/*}"
@@ -87,6 +188,9 @@ if [ -z "$SCRLLM_SYSTEMD_UNIT" ]; then
         trap 'status=$?; [ -f "$LOCKFILE" ] && rm -f "$LOCKFILE"; exit $status' EXIT
     fi
 fi
+
+# Install the optional flash-free capture dependencies only on GNOME Wayland.
+setup_gnome_wayland_capture
 
 # Ensure venv exists
 PY_CMD="$(detect_python)" || { echo "Python not found on PATH."; pause_script; }
