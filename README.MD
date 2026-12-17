@@ -26,7 +26,7 @@ Control Me is a Python application that monitors your screen activity on a confi
     Control_Me.sh
     ```
 
-These steps will ensure that the `Installer.sh` script is executable, the necessary environment variables are set, and the `Control_Me` script can be run from any terminal session.
+These steps will ensure that the `Control_Me.sh` script is executable, the necessary environment variables are set, and the `Control_Me` script can be run from any terminal session.
 
 ### Pacman makepkg (Arch)
 
