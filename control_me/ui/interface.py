@@ -1,5 +1,6 @@
 from PyQt6 import QtCore, QtGui, QtWidgets 
 import os
+import sys
 
 ui_icon_schemes = {
     "default": {
@@ -414,7 +415,6 @@ class UiMainWindow:
         window.setWindowTitle(_translate("MainWindow", "Control Me"))
 
 if __name__ == "__main__":
-    import sys
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("Control Me")
     app.setDesktopFileName("Control_Me")

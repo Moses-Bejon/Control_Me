@@ -7,6 +7,9 @@ import mimetypes
 from pathlib import Path
 from typing import Any
 
+from litellm import completion
+from ollama import chat
+
 
 class LanguageModel:
     def describe_image(
@@ -18,15 +21,11 @@ class LanguageModel:
         use_local_model: bool,
     ) -> str:
         if use_local_model:
-            from ollama import chat
-
             response = chat(
                 model=model_id,
                 messages=[{"role": "user", "content": prompt, "images": [image_path]}],
             )
             return response["message"]["content"]
-
-        from litellm import completion
 
         image = Path(image_path).read_bytes()
         image_b64 = base64.b64encode(image).decode("utf-8")
@@ -57,12 +56,8 @@ class LanguageModel:
         use_local_model: bool,
     ) -> str:
         if use_local_model:
-            from ollama import chat
-
             response = chat(model=model_id, messages=messages)
             return response["message"]["content"]
-
-        from litellm import completion
 
         response = completion(model=model_id, messages=messages, api_key=api_key or None)
         return response.choices[0].message.content

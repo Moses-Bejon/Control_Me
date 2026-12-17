@@ -5,8 +5,18 @@ import traceback
 
 import markdown
 from PyQt6.QtCore import QTimer, Qt
-from PyQt6.QtGui import QCloseEvent, QColor, QPalette, QResizeEvent
-from PyQt6.QtWidgets import QMainWindow, QMessageBox, QFrame, QLabel, QVBoxLayout
+from PyQt6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPalette, QResizeEvent
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QScrollArea,
+    QSystemTrayIcon,
+    QVBoxLayout,
+)
 
 from control_me.application.coordinator import (
     ApplicationCoordinator,
@@ -111,8 +121,6 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
         QTimer.singleShot(250, self.capture_and_describe)
     
     def _setup_chat_container(self) -> None:
-        from PyQt6.QtWidgets import QScrollArea
-        
         # Find and remove the old conversation_text widget
         layout = self.tab1_layout
         layout.removeWidget(self.conversation_text)
@@ -145,8 +153,6 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
         Uses the system tray if available; otherwise falls back to updating the status label.
         """
         try:
-            from PyQt6.QtWidgets import QSystemTrayIcon
-
             if QSystemTrayIcon.isSystemTrayAvailable() and getattr(self, "tray_icon", None):
                 # Use the tray icon to display a transient notification
                 self.tray_icon.showMessage(
@@ -172,9 +178,6 @@ class ScreenshotAnalyzer(QMainWindow, UiMainWindow):
         Adds a context menu with an Exit action so the user can quit from the tray.
         """
         try:
-            from PyQt6.QtWidgets import QSystemTrayIcon, QMenu, QApplication
-            from PyQt6.QtGui import QIcon, QAction
-
             if QSystemTrayIcon.isSystemTrayAvailable():
                 self.tray_icon = QSystemTrayIcon(self)
                 # Use the window icon if available; otherwise an empty QIcon

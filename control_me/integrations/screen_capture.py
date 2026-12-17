@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Mapping
 
 from PIL import Image
+import pyscreenshot
 
 from control_me.application.errors import FlashFreeCaptureUnavailable
 
@@ -30,8 +31,6 @@ class ScreenCaptureAdapter:
             raise FlashFreeCaptureUnavailable(str(exc)) from exc
 
     def capture_regular_screen(self) -> Image.Image:
-        import pyscreenshot
-
         return pyscreenshot.grab()
 
     def uses_mutter_screencast(
